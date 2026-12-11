@@ -411,6 +411,9 @@ function hashPromptGalleryPassword(password) {
 const PORT = Number(process.env.PORT || 3001);
 const HOSTNAME = process.env.HOSTNAME || '0.0.0.0';
 const DB_PATH = process.env.FLYREQ_TASK_DB || path.join(__dirname, 'flyreq-tasks.sqlite');
+// 模型配置与任务数据库放在同一持久化目录，便于随现有 data 卷一起备份。
+const MODEL_REGISTRY_PATH = path.join(path.dirname(DB_PATH), 'model-registry.json');
+const MODEL_REGISTRY_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
 const TASK_TTL_MS = 12 * 60 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
@@ -1432,7 +1435,7 @@ function serveStatic(req, res, pathname) {
 
 const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024; // 10MB
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     let raw = '';
     let rawBytes = 0;
@@ -1443,13 +1446,19 @@ function readJsonBody(req) {
       raw += chunk;
       // 限制必须按 UTF-8 实际字节数计算，避免多字节字符绕过内存上限。
       rawBytes += Buffer.byteLength(chunk, 'utf8');
-      if (rawBytes > MAX_REQUEST_BODY_BYTES) {
+      if (rawBytes > maxBytes) {
         aborted = true;
         raw = ''; // 释放已缓冲内存
         // 不再 req.destroy()：直接重置连接会让客户端收到 ERR_CONNECTION_RESET，
         // 看不到任何错误信息。改为排空剩余入站数据，并以 413 优雅返回（catch -> sendHttpError）。
         req.resume();
-        reject(createHttpError(413, 'PAYLOAD_TOO_LARGE', '请求体过大：参考图过多或分辨率过高，请减少参考图数量或降低分辨率后重试。'));
+        reject(createHttpError(
+          413,
+          'PAYLOAD_TOO_LARGE',
+          maxBytes === MAX_REQUEST_BODY_BYTES
+            ? '请求体过大：参考图过多或分辨率过高，请减少参考图数量或降低分辨率后重试。'
+            : '请求体过大。',
+        ));
       }
     });
     req.on('end', () => {
@@ -1462,6 +1471,70 @@ function readJsonBody(req) {
     });
     req.on('error', reject);
   });
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * 校验模型注册表的最小结构，保留未知字段以兼容后续版本扩展。
+ * @param registry 客户端提交的模型注册表。
+ * @returns 校验失败时返回错误说明；通过时返回 null。
+ */
+function validateModelRegistry(registry) {
+  if (!isPlainObject(registry)) return 'registry 必须是对象';
+  if (typeof registry.schemaVersion !== 'number' || !Number.isFinite(registry.schemaVersion)) {
+    return 'schemaVersion 必须是数字';
+  }
+  for (const field of ['imageModels', 'videoModels', 'textModels']) {
+    if (!Array.isArray(registry[field])) return `${field} 必须是数组`;
+  }
+  if (!isPlainObject(registry.defaults)) return 'defaults 必须是对象';
+  return null;
+}
+
+/**
+ * 读取持久化的模型注册表。
+ * @returns 文件不存在或内容无效时返回 null。
+ */
+function readModelRegistryFile() {
+  try {
+    if (!fs.existsSync(MODEL_REGISTRY_PATH)) return null;
+    const parsed = JSON.parse(fs.readFileSync(MODEL_REGISTRY_PATH, 'utf8'));
+    return isPlainObject(parsed) ? parsed : null;
+  } catch (error) {
+    console.warn('[model-registry] 读取失败，按未配置处理：', error?.message || error);
+    return null;
+  }
+}
+
+/**
+ * 以临时文件 + rename 原子写入模型注册表，避免进程中断留下半截 JSON。
+ * @param registry 已通过校验的模型注册表。
+ * @returns 无返回值；写入失败时抛出异常。
+ */
+function writeModelRegistryFile(registry) {
+  const directory = path.dirname(MODEL_REGISTRY_PATH);
+  fs.mkdirSync(directory, { recursive: true });
+  const tempPath = path.join(
+    directory,
+    `.model-registry.json.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2)}.tmp`,
+  );
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(registry, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    fs.renameSync(tempPath, MODEL_REGISTRY_PATH);
+    // rename 已替换目标文件，再显式收紧权限，覆盖此前可能存在的旧文件。
+    try {
+      fs.chmodSync(MODEL_REGISTRY_PATH, 0o600);
+    } catch (error) {
+      console.warn('[model-registry] 权限设置失败：', error?.message || error);
+    }
+  } finally {
+    try {
+      if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+    } catch { /* ignore cleanup failure */ }
+  }
 }
 
 /**
@@ -2076,12 +2149,13 @@ function createGptImageRequestInit(apiKey, request, resolvedSize, options = {}) 
       formData.append('aspect_ratio', aspectRatio);
     }
 
+    const imageFieldName = request.images.length > 1 ? 'image[]' : 'image';
     request.images.forEach((img, index) => {
       const mimeType = img.mimeType || 'image/png';
       const extension = mimeType.split('/')[1] || 'png';
       const bytes = Buffer.from(img.data, 'base64');
       const blob = new Blob([bytes], { type: mimeType });
-      formData.append('image', blob, `image-${index}.${extension}`);
+      formData.append(imageFieldName, blob, `image-${index}.${extension}`);
     });
 
     return {
@@ -3416,6 +3490,28 @@ async function handleApi(req, res, pathname) {
           'Expires': '0',
         },
       );
+      return true;
+    }
+
+    if (req.method === 'GET' && apiPathname === '/api/flyreq/model-registry') {
+      sendJson(res, 200, { registry: readModelRegistryFile() }, {
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+        'Pragma': 'no-cache',
+        'Expires': '0',
+      });
+      return true;
+    }
+
+    if (req.method === 'PUT' && apiPathname === '/api/flyreq/model-registry') {
+      const body = await readJsonBody(req, MODEL_REGISTRY_BODY_LIMIT_BYTES);
+      const registry = body?.registry;
+      const validationError = validateModelRegistry(registry);
+      if (validationError) {
+        sendJson(res, 400, { error: validationError });
+        return true;
+      }
+      writeModelRegistryFile(registry);
+      sendJson(res, 200, { ok: true });
       return true;
     }
 

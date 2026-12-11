@@ -49,6 +49,12 @@ export function useWorkspaceJobs() {
   const [jobs, setJobs] = useState<StoredJob[]>(loadInitialJobs);
   const jobsRef = useRef(jobs);
   useEffect(() => { jobsRef.current = jobs; }, [jobs]);
+  useEffect(() => {
+    // 服务端模型配置同步到本地缓存后，重新计算工作台的 API Key 就绪状态。
+    const refreshApiKeyState = () => setHasApiKey(hasConfiguredImageModel());
+    window.addEventListener('flyreq-model-registry-updated', refreshApiKeyState);
+    return () => window.removeEventListener('flyreq-model-registry-updated', refreshApiKeyState);
+  }, []);
   const [loadedImages, setLoadedImages] = useState<Set<string>>(new Set());
   const [retryData, setRetryData] = useState<RetryData | null>(null);
   const [clearAllDialogOpen, setClearAllDialogOpen] = useState<Mode | null>(null);

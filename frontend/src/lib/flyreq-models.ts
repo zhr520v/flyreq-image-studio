@@ -71,6 +71,7 @@ export interface FlyreqModelRegistry {
 }
 
 const REGISTRY_KEY = LOCAL_STORAGE_KEYS.modelRegistry;
+const MODEL_REGISTRY_API_PATH = '/api/flyreq/model-registry';
 const DEFAULT_FLYREQ_IMAGE_MODEL_ID = 'flyreq-gpt-image-2';
 const DEFAULT_FLYREQ_VIDEO_MODEL_ID = 'flyreq-sora-2';
 export const DEFAULT_VIDEO_GENERATION_MODEL_ID = 'sora-2';
@@ -499,6 +500,99 @@ export function saveRegistry(registry: FlyreqModelRegistry): void {
   storage.setItem(REGISTRY_KEY, JSON.stringify(normalized));
 }
 
+export interface ModelRegistryServerSyncResult {
+  ok: boolean;
+  error?: string;
+}
+
+/**
+ * 判断服务端返回值是否具备可写入本地缓存的注册表结构。
+ * @param value GET /api/flyreq/model-registry 返回的 registry 字段。
+ * @returns 结构满足最小字段要求时返回 true。
+ */
+function isServerRegistry(value: unknown): value is FlyreqModelRegistry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Partial<FlyreqModelRegistry>;
+  return typeof candidate.schemaVersion === 'number'
+    && Array.isArray(candidate.imageModels)
+    && Array.isArray(candidate.videoModels)
+    && Array.isArray(candidate.textModels)
+    && Boolean(candidate.defaults) && typeof candidate.defaults === 'object' && !Array.isArray(candidate.defaults);
+}
+
+/**
+ * 将模型注册表保存到服务端。
+ * @param registry 需要持久化的注册表；调用方应传入已归一化的数据。
+ * @returns 保存结果；网络或服务端错误时 ok 为 false。
+ */
+export async function persistModelRegistryToServer(registry: FlyreqModelRegistry): Promise<ModelRegistryServerSyncResult> {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') {
+    return { ok: false, error: '当前环境不支持服务端同步' };
+  }
+  try {
+    const response = await fetch(MODEL_REGISTRY_API_PATH, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ registry }),
+    });
+    if (!response.ok) {
+      let detail = '';
+      try {
+        const payload = await response.json() as { error?: unknown };
+        detail = typeof payload?.error === 'string' ? payload.error : '';
+      } catch { /* ignore non-JSON error body */ }
+      return { ok: false, error: detail || `HTTP ${response.status}` };
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+let serverSyncPromise: Promise<void> | null = null;
+
+/**
+ * 在浏览器启动阶段以服务端配置为准同步模型注册表。
+ * 服务端已有配置时覆盖本地缓存；服务端为空且本地已有配置时执行一次性迁移。
+ * 该流程只读取服务端数据，不会因为写回缓存而触发 PUT。
+ * @returns 同步完成后的 Promise；同步失败时保留本地配置。
+ */
+export function syncModelRegistryFromServer(): Promise<void> {
+  if (serverSyncPromise) return serverSyncPromise;
+  serverSyncPromise = (async () => {
+    const storage = getBrowserStorage();
+    if (!storage || typeof fetch !== 'function') return;
+    const cachedRaw = storage.getItem(REGISTRY_KEY);
+    try {
+      const response = await fetch(MODEL_REGISTRY_API_PATH, { cache: 'no-store' });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json() as { registry?: unknown };
+      const serverRegistry = payload?.registry;
+      if (isServerRegistry(serverRegistry)) {
+        storage.setItem(REGISTRY_KEY, JSON.stringify(serverRegistry));
+        if (typeof window !== 'undefined') window.dispatchEvent(new Event('flyreq-model-registry-updated'));
+        return;
+      }
+      if (serverRegistry !== null && serverRegistry !== undefined) {
+        console.warn('[flyreq] 服务端模型配置结构无效，继续使用本地缓存');
+        return;
+      }
+      if (!cachedRaw) return;
+      try {
+        const parsed = JSON.parse(cachedRaw) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        const result = await persistModelRegistryToServer(loadRegistry());
+        if (!result.ok) console.warn('[flyreq] 本地模型配置迁移到服务端失败：', result.error);
+      } catch {
+        console.warn('[flyreq] 本地模型配置无法解析，跳过服务端迁移');
+      }
+    } catch (error) {
+      console.warn('[flyreq] 读取服务端模型配置失败，继续使用本地缓存', error);
+    }
+  })();
+  return serverSyncPromise;
+}
+
 /**
  * 更新工作流默认模型并通知当前页面中的模型消费者刷新。
  * @param patch 需要变更的默认模型字段；未提供的工作流保持原值。
@@ -507,12 +601,19 @@ export function saveRegistry(registry: FlyreqModelRegistry): void {
 export function updateRegistryDefaults(patch: Partial<DefaultModels>): DefaultModels {
   const registry = loadRegistry();
   saveRegistry({ ...registry, defaults: { ...registry.defaults, ...patch } });
-  const persistedDefaults = loadRegistry().defaults;
+  const persistedRegistry = loadRegistry();
+  const persistedDefaults = persistedRegistry.defaults;
   const changed = Object.keys(patch).some(key => {
     const task = key as keyof DefaultModels;
     return registry.defaults[task] !== persistedDefaults[task];
   });
-  if (changed && typeof window !== 'undefined') window.dispatchEvent(new Event('flyreq-model-registry-updated'));
+  if (changed) {
+    if (typeof window !== 'undefined') window.dispatchEvent(new Event('flyreq-model-registry-updated'));
+    // 工作台切换默认模型同样属于配置变更，异步同步服务端，避免下次启动被旧配置覆盖。
+    void persistModelRegistryToServer(persistedRegistry).then(result => {
+      if (!result.ok) console.warn('[flyreq] 默认模型同步到服务端失败：', result.error);
+    });
+  }
   return persistedDefaults;
 }
 

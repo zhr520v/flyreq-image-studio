@@ -23,6 +23,8 @@ out.zip
 
 # database & images (backend)
 backend/flyreq-tasks.sqlite*
+backend/model-registry.json
+backend/.model-registry.json.*.tmp
 backend/flyreq-images/
 backend/logs/
 logs/

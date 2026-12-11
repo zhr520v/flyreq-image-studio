@@ -52,6 +52,7 @@ import {
   isCompleteVideoModel,
   isXaiImaginePresetId,
   loadRegistry,
+  persistModelRegistryToServer,
   saveRegistry,
   type DefaultModels,
   type ImageModelConfig,
@@ -72,6 +73,7 @@ import {
 } from '@/lib/external-model-config';
 import { syncDynamicModelExports } from '@/lib/gemini-config';
 import { exportAllData, importAllData, downloadBlob, generateBackupFilename, type BackupProgress as BackupProgressType } from '@/lib/backup-utils';
+import { dispatchImageActionToast } from '@/lib/image-actions';
 import { checkModelsAvailability, fetchRemoteModels, type ModelStatus, type RemoteModelOption } from '@/lib/flyreq-task-client';
 import { hasConfiguredImageModel, isPromptOptimizeEnabled, setPromptOptimizeEnabled } from '@/lib/settings-storage';
 import { saveFirstImageModelAsFormDefault } from '@/lib/form-settings';
@@ -990,6 +992,13 @@ export function SettingsModal({ isOpen, onClose, onApiKeyChange, externalModelCo
     for (const modelId of pendingModelCatalogClearsRef.current) clearModelCatalogCache(modelId);
     pendingModelCatalogClearsRef.current.clear();
     const persistedRegistry = loadRegistry();
+    // 本地缓存已即时生效，再异步写入服务端；失败只提示，不回滚本地配置。
+    void persistModelRegistryToServer(persistedRegistry).then(result => {
+      if (!result.ok) {
+        console.warn('[flyreq] 模型配置保存到服务端失败：', result.error);
+        dispatchImageActionToast(t('settings.serverSaveFailed'), 'error');
+      }
+    });
     if (hasNoCompleteImageModelBeforeSave && persistedRegistry.defaults.textToImage) {
       saveFirstImageModelAsFormDefault(persistedRegistry.defaults.textToImage);
       notifyImageModelDefaultUpdated();
