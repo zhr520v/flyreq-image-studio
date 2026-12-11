@@ -126,7 +126,8 @@ function resolveStoredImagePath(imageDir, taskId, itemIndex, subIndex) {
     const candidate = path.resolve(baseDir, `${baseName}${extension}`);
     if (path.dirname(candidate) !== baseDir) continue;
     try {
-      if (fs.statSync(candidate).isFile()) return candidate;
+      // lstat 不跟随符号链接，避免通过指向目录外的链接绕过路径校验。
+      if (fs.lstatSync(candidate).isFile()) return candidate;
     } catch {
       // 文件不存在时继续尝试其他扩展名。
     }
@@ -156,7 +157,7 @@ function listTaskImageFiles(imageDir, taskId) {
     const candidate = path.resolve(baseDir, name);
     if (path.dirname(candidate) !== baseDir) continue;
     try {
-      if (fs.statSync(candidate).isFile()) files.push(candidate);
+      if (fs.lstatSync(candidate).isFile()) files.push(candidate);
     } catch {
       // 并发删除后的文件直接忽略。
     }
