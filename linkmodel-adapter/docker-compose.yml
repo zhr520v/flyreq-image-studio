@@ -1,0 +1,11 @@
+services:
+  linkmodel-adapter:
+    build: .
+    container_name: flyreq-linkmodel-adapter
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"
+      # Optional: if FlyReq already sends the LinkModel key, this can stay empty.
+      LINKMODEL_API_KEY: "${LINKMODEL_API_KEY:-}"
+    restart: unless-stopped
