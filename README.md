@@ -559,17 +559,18 @@ https://image.flyreq.com/zh/?provider={"type":"video","protocol":"openai","model
 
 - 提交后入队，服务端并发处理（默认上限 50，可通过 `FLYREQ_TASK_CONCURRENCY` 调整）
 - 浏览器通过 **WebSocket** 实时接收任务/队列状态，断线自动重连，失败 5 次后回退 **HTTP 轮询**（30 秒间隔）
-- 任务结果本地落盘（`backend/flyreq-images/`），HTTP 路由 `/api/flyreq/images/:taskId/:index` 直接提供
-- 任务 TTL 12 小时，过期自动清理（5 分钟一次）
+- 任务结果写入磁盘（`backend/flyreq-images/`）并登记到 SQLite `task_items`，可通过 `/api/flyreq/tasks/:id/items/:index/images/:sub` 读取
+- 服务端提供图片历史：`GET /api/flyreq/tasks?limit=&offset=&mode=` 分页列表、`DELETE /api/flyreq/tasks/:id` 删除单条、`POST /api/flyreq/tasks/clear` 按范围清空
+- 图片任务历史与产物默认保留 30 天（`FLYREQ_TASK_RETENTION_DAYS`，0 或负数表示永不自动删除），过期任务每 5 分钟清理一次
 - 服务重启时把残留"处理中"任务标记为失败并删除产物，避免幽灵任务
 
 ### 体验与工程化
 
 - PWA（`next-pwa`），可安装到桌面
-- 三端兼容 UI：桌面端、平板端、移动端自适应布局，提供一致的用户体验
+- 三端兼容 UI：桌面端、平板、移动端自适应布局，提供一致的用户体验
 - 暗色 / 亮色主题切换
 - 宽屏 / 窄屏自适应布局（左侧垂直 Tab + 右侧内容）
-- 历史任务持久化（IndexedDB / localStorage）
+- 历史任务双写：本地 IndexedDB / localStorage 缓存 + 服务端 SQLite 历史；换浏览器或清缓存后可从服务端恢复
 - 一键备份 / 恢复（`JSZip` 打包 localStorage + IndexedDB，支持跳过不兼容旧配置并恢复其余数据）
 - 历史图片懒加载（`@tanstack/react-virtual`）
 - 随机图、Toast 通知、确认对话框
@@ -587,6 +588,7 @@ https://image.flyreq.com/zh/?provider={"type":"video","protocol":"openai","model
 | `HOSTNAME` | 否 | `0.0.0.0` | 绑定地址，`localhost`/`127.0.0.1` 仅本机 |
 | `NODE_ENV` | **是** | `production` | **必须为 `production`**，否则会走 Next dev 模式 |
 | `FLYREQ_TASK_DB` | 否 | `./flyreq-tasks.sqlite` | SQLite 文件路径，建议放到持久化目录 |
+| `FLYREQ_TASK_RETENTION_DAYS` | 否 | `30` | 图片任务历史与产物保留天数；`0` 或负数表示永不自动删除；视频任务仍使用原 12 小时 TTL |
 | `FLYREQ_TASK_CONCURRENCY` | 否 | `50` | 最大并发任务数（绝对上限 50） |
 | `FLYREQ_MAX_QUEUE_SIZE` | 否 | `200` | 全局最大待处理任务数 |
 | `FLYREQ_RATE_LIMIT_WINDOW_MS` | 否 | `60000` | 创建任务速率限制窗口，单位毫秒 |
@@ -716,7 +718,7 @@ FLYREQ_ACCEPT_NEW_TASKS=false
 保存即生效。等待在飞任务完成后即可重启升级。再次开启设为 `true` 或留空。
 
 **任务多久会过期？**
-创建后 12 小时；前端在拿到结果后会调用 `/ack` 续期 2 分钟，给下载留时间。超过 TTL 服务端删除数据库记录与产物图片。
+图片任务默认从完成时间起保留 30 天，可通过 `FLYREQ_TASK_RETENTION_DAYS` 调整；`0` 或负数表示永不自动删除。前端调用 `/ack` 不再缩短保留期，只按该保留期续算。超过保留期的图片任务会被服务端删除数据库记录与产物图片；视频任务仍按原 12 小时 TTL 清理。
 
 **New API 已经生成成功，为什么前端仍然显示 504？**
 如果 FlyReq Image 后端通过 Cloudflare 橙云域名访问 New API，长时间无响应的图片生成请求可能被 Cloudflare / Nginx 网关提前截断，New API 控制台仍可能显示上游任务成功。推荐优先让 FlyReq Image 后端使用 New API 的 Docker 内网地址或灰云域名；同时可在对应图片模型中开启“流式图片请求”，让兼容接口通过 `stream=true` 持续返回事件，降低 504 概率。上游不支持该参数时，任务会直接失败并保留错误信息。

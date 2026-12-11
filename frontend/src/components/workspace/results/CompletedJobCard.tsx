@@ -118,8 +118,9 @@ export const CompletedJobCard = memo(function CompletedJobCard({ job, largeThumb
 
   /** 是否存在仍以远程 URL 形式呈现的图片（即首次本地缓存失败、需要"重新下载"补齐）。 */
   const needsRedownload = useMemo(
-    () => sourceImages.some(img => img.startsWith('URL:') || img.startsWith('MULTI_URL:')),
-    [sourceImages]
+    // 服务端历史任务的图片本来就按服务端 URL 渲染，不需要也不应该全部缓存进 IndexedDB。
+    () => !job.serverHistory && sourceImages.some(img => img.startsWith('URL:') || img.startsWith('MULTI_URL:')),
+    [job.serverHistory, sourceImages]
   );
   const downloadProgressSummary = useMemo(
     () => getDownloadProgressSummary(job.imageDownloadProgress),

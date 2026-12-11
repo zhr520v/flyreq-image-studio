@@ -64,6 +64,8 @@ export interface StoredJob {
   sseRequests?: number;
   serverTaskId?: string;
   serverTaskAcked?: boolean;
+  /** true 表示该任务由服务端历史恢复，图片直接使用服务端 URL，不写入本地 IndexedDB。 */
+  serverHistory?: boolean;
   refImages?: RefImageData[];
   originalPrompt?: string;
   blobUrls?: string[];
@@ -206,7 +208,8 @@ export function loadJobs(): StoredJob[] {
 export function saveJobs(jobs: StoredJob[]) {
   if (typeof window === 'undefined') return;
 
-  const lightweight = jobs.map(({ ...job }) => {
+  // 服务端恢复的任务每次刷新都会重新拉取，不写入 localStorage，避免留下没有图片的幽灵卡片。
+  const lightweight = jobs.filter(job => !job.serverHistory).map(({ ...job }) => {
     delete job.imageData;
     delete job.images;
     delete job.refImages;

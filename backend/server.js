@@ -26,6 +26,17 @@ const {
   logImageUpstreamRequest,
   logImageUpstreamResponse,
 } = require('./image-upstream-logger');
+const {
+  DEFAULT_RETENTION_DAYS: DEFAULT_IMAGE_TASK_RETENTION_DAYS,
+  parseRetentionDays: parseImageTaskRetentionDays,
+  computeRetentionExpiresAt,
+  resolveStoredImagePath,
+  parseItemImageRefs,
+  isImageTaskMode,
+  deleteTaskImageFiles: deleteTaskImageFilesInDir,
+  listImageTasks,
+  clearImageTasks,
+} = require('./image-history');
 
 const ENV_FILE_PATHS = [...new Set([
   path.join(__dirname, '.env'),
@@ -494,6 +505,23 @@ function parseIntegerEnv(value, fallback, { min = 0, max = Number.MAX_SAFE_INTEG
   const parsed = Number(value);
   if (!Number.isFinite(parsed)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(parsed)));
+}
+
+/**
+ * 读取图片任务历史保留天数（0 或负数表示永不自动删除）。
+ * @returns {number} 当前生效的保留天数。
+ */
+function getImageTaskRetentionDays() {
+  return parseImageTaskRetentionDays(getRuntimeEnv().FLYREQ_TASK_RETENTION_DAYS, DEFAULT_IMAGE_TASK_RETENTION_DAYS);
+}
+
+/**
+ * 计算图片任务到期时间；retention<=0 时返回 null，使清理逻辑跳过该任务。
+ * @param {string} baseIso 任务完成或创建时间。
+ * @returns {string|null} 到期 ISO 时间。
+ */
+function getImageTaskExpiresAt(baseIso) {
+  return computeRetentionExpiresAt(baseIso, getImageTaskRetentionDays());
 }
 
 function getLimitConfig() {
@@ -1242,48 +1270,15 @@ async function readResponseBufferWithLimit(response, maxBytes) {
   }
 }
 
-function getTaskImageFiles(taskId) {
-  try {
-    if (!fs.existsSync(IMAGE_DIR)) return [];
-    const prefix = `${taskId}-`;
-    return fs.readdirSync(IMAGE_DIR)
-      .filter(name => name.startsWith(prefix))
-      .map(name => path.join(IMAGE_DIR, name));
-  } catch {
-    return [];
-  }
-}
-
-function deleteImageFile(filePath, _taskId) {
-  try {
-    if (!fs.existsSync(filePath)) {
-      return { success: true, reason: 'not_found' };
-    }
-    fs.unlinkSync(filePath);
-    return { success: true };
-  } catch (error) {
-    console.warn(`[image-lifecycle] 删除文件失败: ${filePath}`, error?.message || error);
-    return { success: false, reason: error?.message || String(error) };
-  }
-}
-
+/**
+ * 删除任务的全部图片产物；文件路径只从图片目录内的任务前缀文件解析，避免路径穿越。
+ * @param {string} taskId 任务 ID。
+ * @returns {{total: number, success: number, notFound: number, failed: number}} 清理统计。
+ */
 function deleteTaskImageFiles(taskId) {
-  const files = getTaskImageFiles(taskId);
-  let successCount = 0;
-  let notFoundCount = 0;
-  let failedCount = 0;
-  for (const filePath of files) {
-    const result = deleteImageFile(filePath, taskId);
-    if (result.success && result.reason === 'not_found') {
-      notFoundCount++;
-    } else if (result.success) {
-      successCount++;
-    } else {
-      failedCount++;
-    }
-  }
-  console.log(`[image-lifecycle] 任务图片清理完成: taskId=${taskId}, total=${files.length}, success=${successCount}, notFound=${notFoundCount}, failed=${failedCount}`);
-  return { total: files.length, success: successCount, notFound: notFoundCount, failed: failedCount };
+  const result = deleteTaskImageFilesInDir(IMAGE_DIR, taskId);
+  console.log(`[image-lifecycle] 任务图片清理完成: taskId=${taskId}, total=${result.total}, success=${result.deleted}, notFound=${result.notFound}, failed=${result.failed}`);
+  return { total: result.total, success: result.deleted, notFound: result.notFound, failed: result.failed };
 }
 
 function initDatabase() {
@@ -1325,11 +1320,40 @@ function initDatabase() {
   `).all(TASK_STATUS.QUEUED, TASK_STATUS.PROCESSING).map(r => r.id);
   db.prepare(`
     UPDATE tasks
-    SET status = 'failed', error = ?, completed_at = ?, expires_at = ?
+    SET status = 'failed', error = ?, completed_at = ?,
+        expires_at = CASE WHEN mode IN ('text-to-image', 'image-to-image') THEN ? ELSE ? END
     WHERE status IN (?, ?)
-  `).run('服务器重启，任务已中断，请重新生成', now, new Date(Date.now() + TASK_TTL_MS).toISOString(), TASK_STATUS.QUEUED, TASK_STATUS.PROCESSING);
+  `).run(
+    '服务器重启，任务已中断，请重新生成',
+    now,
+    getImageTaskExpiresAt(now),
+    new Date(Date.now() + TASK_TTL_MS).toISOString(),
+    TASK_STATUS.QUEUED,
+    TASK_STATUS.PROCESSING,
+  );
   for (const id of interruptedIds) {
     deleteTaskImageFiles(id);
+  }
+
+  // 旧版本按 12 小时 TTL 记录 expires_at，升级后按保留期重新计算图片任务到期时间，
+  // 避免已有历史在服务启动后的第一轮清理中被立即删除。视频任务保持原 TTL 行为。
+  const retentionDays = getImageTaskRetentionDays();
+  const terminalImageTaskSql = `
+    UPDATE tasks
+    SET expires_at = ?
+    WHERE mode IN ('text-to-image', 'image-to-image')
+      AND status IN ('completed', 'failed', 'cancelled', 'expired')
+  `;
+  if (retentionDays > 0) {
+    db.prepare(`
+      UPDATE tasks
+      SET expires_at = strftime('%Y-%m-%dT%H:%M:%fZ', COALESCE(completed_at, created_at), ?)
+      WHERE mode IN ('text-to-image', 'image-to-image')
+        AND status IN ('completed', 'failed', 'cancelled', 'expired')
+        AND COALESCE(completed_at, created_at) IS NOT NULL
+    `).run(`+${retentionDays} days`);
+  } else {
+    db.prepare(terminalImageTaskSql).run(null);
   }
 }
 
@@ -3114,7 +3138,7 @@ async function runTask(taskId) {
   const request = parseJsonSafely(task.request_json);
   if (!request || typeof request !== 'object' || Array.isArray(request)) {
     const completedAt = new Date().toISOString();
-    const expiresAt = new Date(Date.now() + TASK_TTL_MS).toISOString();
+    const expiresAt = getImageTaskExpiresAt(completedAt);
     db.prepare("UPDATE tasks SET status = 'failed', error = ?, completed_at = ?, expires_at = ? WHERE id = ? AND status IN (?, ?)")
       .run('任务请求数据损坏，无法执行', completedAt, expiresAt, taskId, TASK_STATUS.QUEUED, TASK_STATUS.LEGACY_QUEUED);
     cleanupTaskRuntimeState(taskId);
@@ -3162,7 +3186,7 @@ async function runTask(taskId) {
   const sse = sseResponses > 0 ? { responses: sseResponses, requests: request.parallelCount } : undefined;
 
   const completedAt = new Date().toISOString();
-  const expiresAt = new Date(Date.now() + TASK_TTL_MS).toISOString();
+  const expiresAt = getImageTaskExpiresAt(completedAt);
   if (images.length > 0) {
     const warning = errors.length > 0 ? `${errors.length} 张图片生成失败: ${errors.join('; ')}` : null;
     db.prepare(`
@@ -3420,6 +3444,7 @@ function setupWebSocketServer() {
 async function handleApi(req, res, pathname) {
   try {
     const apiPathname = pathname.replace(/\/+$/, '');
+    const requestUrl = new URL(req.url || '/', 'http://localhost');
 
     if (req.method === 'GET' && apiPathname === '/api/flyreq/queue-status') {
       sendJson(res, 200, getQueueStats());
@@ -3754,6 +3779,31 @@ async function handleApi(req, res, pathname) {
       return true;
     }
 
+    if (req.method === 'GET' && apiPathname === '/api/flyreq/tasks') {
+      const mode = requestUrl.searchParams.get('mode') || 'all';
+      const result = listImageTasks(db, {
+        mode,
+        limit: requestUrl.searchParams.get('limit'),
+        offset: requestUrl.searchParams.get('offset'),
+        imageDir: IMAGE_DIR,
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (req.method === 'POST' && apiPathname === '/api/flyreq/tasks/clear') {
+      const body = await readJsonBody(req);
+      const scope = typeof body?.scope === 'string' ? body.scope : '';
+      if (scope !== 'all' && !isImageTaskMode(scope)) {
+        sendJson(res, 400, { error: 'scope 必须是 all、text-to-image 或 image-to-image' });
+        return true;
+      }
+      const result = clearImageTasks(db, { scope, imageDir: IMAGE_DIR });
+      console.log(`[image-history] 清空图片历史: scope=${scope}, deleted=${result.deleted}, skipped=${result.skipped}, failed=${result.failed}, files=${result.filesDeleted}`);
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
     if (req.method === 'POST' && apiPathname === '/api/flyreq/tasks/batch') {
       const body = await readJsonBody(req);
       const taskIds = createTaskBatch(body, req);
@@ -3768,10 +3818,74 @@ async function handleApi(req, res, pathname) {
       return true;
     }
 
+    const taskItemImageMatch = apiPathname.match(/^\/api\/flyreq\/tasks\/([^/]+)\/items\/(\d+)\/(?:image|images(?:\/(\d+))?)$/);
+    if (req.method === 'GET' && taskItemImageMatch) {
+      const taskId = decodeURIComponent(taskItemImageMatch[1]);
+      const itemIndex = Number(taskItemImageMatch[2]);
+      const requestedSubIndex = taskItemImageMatch[3] !== undefined ? Number(taskItemImageMatch[3]) : null;
+      if (!/^[a-zA-Z0-9-]+$/.test(taskId)) {
+        sendJson(res, 400, { error: 'Invalid taskId' });
+        return true;
+      }
+      // 只允许读取数据库 task_items 中登记、且解析后仍位于图片目录内的文件。
+      const item = db.prepare('SELECT item_index, image_data FROM task_items WHERE task_id = ? AND item_index = ?')
+        .get(taskId, itemIndex);
+      if (!item) {
+        sendJson(res, 404, { error: 'Not Found' });
+        return true;
+      }
+      const recordedSubIndexes = parseItemImageRefs(item.image_data)
+        .filter(ref => ref.taskId === taskId && ref.itemIndex === itemIndex)
+        .map(ref => ref.subIndex);
+      const subIndex = requestedSubIndex ?? recordedSubIndexes[0];
+      if (!Number.isInteger(subIndex) || !recordedSubIndexes.includes(subIndex)) {
+        sendJson(res, 404, { error: 'Not Found' });
+        return true;
+      }
+      const filePath = resolveStoredImagePath(IMAGE_DIR, taskId, itemIndex, subIndex);
+      if (!filePath) {
+        sendJson(res, 404, { error: 'Not Found' });
+        return true;
+      }
+      try {
+        const stat = fs.statSync(filePath);
+        pipeFileToResponse(res, filePath, 200, {
+          'Content-Type': getContentType(filePath),
+          'Content-Length': stat.size,
+          'Cache-Control': 'private, max-age=86400',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Disposition': 'inline',
+        });
+      } catch {
+        sendJson(res, 404, { error: 'Not Found' });
+      }
+      return true;
+    }
+
     const match = apiPathname.match(/^\/api\/flyreq\/tasks\/([^/]+)(?:\/(ack))?$/);
     if (!match) return false;
     const taskId = decodeURIComponent(match[1]);
     const action = match[2];
+
+    if (req.method === 'DELETE' && !action) {
+      const row = db.prepare('SELECT id, mode, status FROM tasks WHERE id = ?').get(taskId);
+      if (!row || !isImageTaskMode(row.mode)) {
+        sendJson(res, 404, { error: '图片任务不存在' });
+        return true;
+      }
+      if (row.status === TASK_STATUS.PROCESSING) {
+        sendJson(res, 409, { error: '任务正在生成中，无法删除' });
+        return true;
+      }
+      if (row.status === TASK_STATUS.QUEUED || row.status === TASK_STATUS.LEGACY_QUEUED) {
+        const queueIndex = queue.indexOf(taskId);
+        if (queueIndex >= 0) queue.splice(queueIndex, 1);
+        cleanupTaskRuntimeState(taskId);
+      }
+      deleteTask(taskId);
+      sendJson(res, 200, { ok: true, id: taskId });
+      return true;
+    }
 
     if (req.method === 'GET' && !action) {
       const task = serializeTask(db.prepare('SELECT * FROM tasks WHERE id = ?').get(taskId));
@@ -3780,12 +3894,15 @@ async function handleApi(req, res, pathname) {
     }
 
     if (req.method === 'POST' && action === 'ack') {
-      const ACK_GRACE_MS = 120 * 1000;
-      const existing = db.prepare('SELECT id FROM tasks WHERE id = ?').get(taskId);
+      // 图片历史现在由服务端长期保留：ack 不再缩短到期时间，只按保留期续算，
+      // 避免前端下载完成后 2 分钟即删除任务与产物。
+      const existing = db.prepare(`
+        SELECT id, mode, completed_at, created_at FROM tasks
+        WHERE id = ? AND mode IN ('text-to-image', 'image-to-image')
+      `).get(taskId);
       if (existing) {
-        db.prepare('UPDATE tasks SET expires_at = ? WHERE id = ?').run(
-          new Date(Date.now() + ACK_GRACE_MS).toISOString(), taskId
-        );
+        const baseIso = existing.completed_at || existing.created_at || new Date().toISOString();
+        db.prepare('UPDATE tasks SET expires_at = ? WHERE id = ?').run(getImageTaskExpiresAt(baseIso), taskId);
       }
       sendJson(res, 200, { ok: true });
       return true;

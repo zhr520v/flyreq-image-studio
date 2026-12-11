@@ -53,7 +53,6 @@ export function WorkspaceShell() {
   const [generationHistoryFilter, setGenerationHistoryFilter] = useState<GenerationHistoryFilter>('all');
   const [generationClearScope, setGenerationClearScope] = useState<HistoryClearScope | null>(null);
   const [referenceDraft, setReferenceDraft] = useState<{ id: number; refImages: RefImageData[]; prompt?: string } | null>(null);
-  const workspace = useWorkspaceJobs();
   const galleryConfig = usePromptGalleryConfig();
   const promptGallery = usePromptGalleryAccess(galleryConfig.mode, galleryConfig.passwordEnabled, setError, () => setActiveTab('prompt-gallery'), locale);
 
@@ -72,6 +71,8 @@ export function WorkspaceShell() {
   const dismissToast = useCallback((id: string) => {
     setToasts(prev => prev.filter(t => t.id !== id));
   }, []);
+  const handleServerDeleteError = useCallback((message: string) => showToast(message, 'error'), [showToast]);
+  const workspace = useWorkspaceJobs({ onServerDeleteError: handleServerDeleteError });
 
   useEffect(() => subscribeImageActionToasts(detail => showToast(detail.message, detail.type)), [showToast]);
 
@@ -429,7 +430,8 @@ export function WorkspaceShell() {
             const jobId = workspace.cancelJobId;
             workspace.setCancelJobId(null);
             if (jobId) {
-              void workspace.removeJob(jobId);
+              // 取消生成只删除本地记录：服务端任务可能已进入队列，由服务端自行完成或过期。
+              void workspace.removeJob(jobId, { skipServerDelete: true });
             }
           }}
           onCancel={() => workspace.setCancelJobId(null)}

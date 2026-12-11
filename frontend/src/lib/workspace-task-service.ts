@@ -295,6 +295,24 @@ export async function finalizeCompletedServerTask(
   const sseMetadata = getTaskSseMetadata(task);
 
   if (task.status === 'completed' && images.length > 0) {
+    // 服务端历史恢复的任务直接用服务端 URL 渲染，不再把全部图片下载进 IndexedDB。
+    if (job.serverHistory) {
+      await actions.completeJob(job.id, {
+        ...job,
+        ...sseMetadata,
+        status: 'completed',
+        created_at: createdAt,
+        completed_at: completedAt,
+        images,
+        imageData: images[0],
+        warning: task.warning,
+        serverTaskAcked: true,
+        serverHistory: true,
+        imageDownloadProgress: undefined,
+      });
+      return;
+    }
+
     const hasUrlImages = images.some(img => img.startsWith('URL:'));
 
     if (!hasUrlImages) {

@@ -17,9 +17,21 @@ import { getCompatibleRetryData, type RetryData } from '@/lib/model-capabilities
 import { classifyFailureFromMessage } from '@/lib/task-failure';
 import { deleteStoredBlobs, revokeBlobUrls } from '@/lib/image-downloader';
 import { retryDownloadCachedImages, type FailJobOptions } from '@/lib/workspace-task-service';
+import {
+  clearServerImageTasks,
+  deleteServerImageTask,
+  fetchServerImageHistory,
+  mergeServerImageHistory,
+  type ServerHistoryClearScope,
+} from '@/lib/server-image-history';
 
 function isWaitingJob(job: StoredJob): boolean {
   return job.status === 'processing' || job.status === 'queued' || job.status === '排队中';
+}
+
+export interface WorkspaceJobsOptions {
+  /** 服务端历史删除失败时通知用户（本地记录仍会删除，但刷新后可能重新出现）。 */
+  onServerDeleteError?: (message: string) => void;
 }
 
 /**
@@ -44,7 +56,8 @@ function loadInitialJobs(): StoredJob[] {
   }));
 }
 
-export function useWorkspaceJobs() {
+export function useWorkspaceJobs(options: WorkspaceJobsOptions = {}) {
+  const { onServerDeleteError } = options;
   const [hasApiKey, setHasApiKey] = useState(() => hasConfiguredImageModel());
   const [jobs, setJobs] = useState<StoredJob[]>(loadInitialJobs);
   const jobsRef = useRef(jobs);
@@ -90,12 +103,32 @@ export function useWorkspaceJobs() {
                 error: image.error,
               };
             }));
-            setLoadedImages(new Set(imageMap.keys()));
+            setLoadedImages(prev => new Set([...prev, ...imageMap.keys()]));
           };
           request.onerror = () => reportWorkspaceStorageError(request.error);
         })
         .catch(reportWorkspaceStorageError);
     }
+  }, []);
+
+  useEffect(() => {
+    // 服务端历史是本地缓存的补充：加载失败时静默回退本地记录，不阻断工作台。
+    let cancelled = false;
+    fetchServerImageHistory()
+      .then(serverTasks => {
+        if (cancelled) return;
+        setJobs(prev => mergeServerImageHistory(prev, serverTasks).jobs);
+        const imageTaskIds = serverTasks
+          .filter(task => (task.images?.length || 0) > 0 || (task.items || []).some(item => (item.imageUrls?.length || 0) > 0 || item.imageUrl))
+          .map(task => task.id);
+        if (imageTaskIds.length > 0) {
+          setLoadedImages(prev => new Set([...prev, ...imageTaskIds]));
+        }
+      })
+      .catch(error => {
+        console.warn('[server-history] 服务端图片历史加载失败，已回退本地缓存', error);
+      });
+    return () => { cancelled = true; };
   }, []);
 
   const persistJobs = useCallback((updater: (prev: StoredJob[]) => StoredJob[]) => {
@@ -157,8 +190,20 @@ export function useWorkspaceJobs() {
     }
   }, [persistJobs]);
 
-  const removeJob = useCallback(async (jobId: string) => {
+  const removeJob = useCallback(async (jobId: string, options: { skipServerDelete?: boolean } = {}) => {
     const removedJob = jobsRef.current.find(job => job.id === jobId);
+    const serverTaskId = removedJob?.serverTaskId || (removedJob?.serverHistory ? removedJob.id : undefined);
+    let serverDeleted = true;
+    let serverError: string | undefined;
+    if (serverTaskId && !options.skipServerDelete) {
+      try {
+        await deleteServerImageTask(serverTaskId);
+      } catch (error) {
+        serverDeleted = false;
+        serverError = error instanceof Error ? error.message : String(error);
+        onServerDeleteError?.(`服务端删除失败：${serverError}；该记录刷新后可能重新出现。`);
+      }
+    }
     if (removedJob?.blobUrls) {
       revokeBlobUrls(removedJob.blobUrls);
     }
@@ -172,13 +217,30 @@ export function useWorkspaceJobs() {
       deleteImage(jobId).catch(reportWorkspaceStorageError),
       deleteStoredBlobs(jobId, removedJob?.images?.length).catch(reportWorkspaceStorageError),
     ]);
-  }, [persistJobs]);
+    return { serverDeleted, serverError };
+  }, [onServerDeleteError, persistJobs]);
 
   const clearJobsByMode = useCallback(async (modeFilter: Mode) => {
+    let serverFailed = false;
+    // 本地缓存可以清空，服务端历史必须先删；失败时提示用户刷新后可能重新出现。
+    if (modeFilter === 'text-to-image' || modeFilter === 'image-to-image') {
+      try {
+        const result = await clearServerImageTasks(modeFilter as ServerHistoryClearScope);
+        if (result.failed > 0 || result.skipped > 0) {
+          serverFailed = true;
+          onServerDeleteError?.(`服务端有 ${result.failed + result.skipped} 个任务未能删除（可能仍在生成），刷新后可能重新出现。`);
+        }
+      } catch (error) {
+        serverFailed = true;
+        const message = error instanceof Error ? error.message : String(error);
+        onServerDeleteError?.(`服务端历史清空失败：${message}；刷新后已删除的记录可能重新出现。`);
+      }
+    }
+
     const toRemove = jobsRef.current.filter(job => job.mode === modeFilter);
     if (toRemove.length === 0) {
       setClearAllDialogOpen(null);
-      return;
+      return { serverFailed };
     }
 
     for (const job of toRemove) {
@@ -200,7 +262,8 @@ export function useWorkspaceJobs() {
       deleteStoredBlobs(job.id, job.images?.length).catch(reportWorkspaceStorageError),
     ]));
     setClearAllDialogOpen(null);
-  }, [persistJobs]);
+    return { serverFailed };
+  }, [onServerDeleteError, persistJobs]);
 
   const textJobs = useMemo(
     () => jobs.filter(job => job.mode === 'text-to-image').sort(compareStoredJobsByDisplayOrder),
