@@ -38,6 +38,15 @@ const {
   clearImageTasks,
   importImageTask,
 } = require('./image-history');
+const {
+  ASSET_ID_PATTERN,
+  initAssetLibrary,
+  listAssets: listAssetLibraryItems,
+  importAsset: importAssetLibraryItem,
+  updateAsset: updateAssetLibraryItem,
+  deleteAsset: deleteAssetLibraryItem,
+  getAssetFile: getAssetLibraryFile,
+} = require('./asset-library');
 
 const ENV_FILE_PATHS = [...new Set([
   path.join(__dirname, '.env'),
@@ -467,6 +476,10 @@ const IS_DEV = process.env.NODE_ENV !== 'production';
 const STATIC_DIR = path.join(__dirname, '..', 'frontend', 'out');
 const IMAGE_DIR = process.env.FLYREQ_IMAGE_DIR || path.join(__dirname, 'flyreq-images');
 const VIDEO_DIR = process.env.FLYREQ_VIDEO_DIR || path.join(__dirname, 'flyreq-videos');
+// 素材库与任务数据库放在同一持久化目录，随现有 data 卷一起备份。
+const ASSET_DIR = process.env.FLYREQ_ASSET_DIR || path.join(path.dirname(DB_PATH), 'flyreq-assets');
+// 单条素材 blob 上限 64MB，base64 编码后约 85MB，预留 JSON 包装空间。
+const ASSET_IMPORT_BODY_LIMIT_BYTES = 96 * 1024 * 1024;
 const taskRefImages = new Map();
 const taskVideoFiles = new Map();
 const videoTaskAbortControllers = new Map();
@@ -3559,6 +3572,95 @@ async function handleApi(req, res, pathname) {
       return true;
     }
 
+    if (req.method === 'GET' && apiPathname === '/api/flyreq/assets') {
+      const result = listAssetLibraryItems(db, {
+        limit: requestUrl.searchParams.get('limit'),
+        offset: requestUrl.searchParams.get('offset'),
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (req.method === 'POST' && apiPathname === '/api/flyreq/assets/import') {
+      // 一次性导入浏览器本地素材：只写素材库，不调用任何上游生成接口。
+      const body = await readJsonBody(req, ASSET_IMPORT_BODY_LIMIT_BYTES);
+      const result = importAssetLibraryItem(db, {
+        asset: body?.asset,
+        blob: body?.blob,
+        thumbnail: body?.thumbnail,
+        assetDir: ASSET_DIR,
+      });
+      console.log(`[asset-library] 导入素材: id=${result.id}, kind=${result.kind}, skipped=${result.skipped === true}`);
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    const assetFileMatch = apiPathname.match(/^\/api\/flyreq\/assets\/([^/]+)\/(blob|thumbnail)$/);
+    if (req.method === 'GET' && assetFileMatch) {
+      let assetId;
+      try {
+        assetId = decodeURIComponent(assetFileMatch[1]);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid assetId' });
+        return true;
+      }
+      if (!ASSET_ID_PATTERN.test(assetId)) {
+        sendJson(res, 400, { error: 'Invalid assetId' });
+        return true;
+      }
+      const file = getAssetLibraryFile(db, {
+        id: assetId,
+        assetDir: ASSET_DIR,
+        thumbnail: assetFileMatch[2] === 'thumbnail',
+      });
+      if (!file) {
+        sendJson(res, 404, { error: 'Not Found' });
+        return true;
+      }
+      pipeFileToResponse(res, file.filePath, 200, {
+        'Content-Type': file.mimeType,
+        'Content-Length': file.sizeBytes,
+        'Cache-Control': 'private, max-age=86400',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Disposition': 'inline',
+      });
+      return true;
+    }
+
+    const assetItemMatch = apiPathname.match(/^\/api\/flyreq\/assets\/([^/]+)$/);
+    if (assetItemMatch && (req.method === 'PUT' || req.method === 'DELETE')) {
+      let assetId;
+      try {
+        assetId = decodeURIComponent(assetItemMatch[1]);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid assetId' });
+        return true;
+      }
+      if (!ASSET_ID_PATTERN.test(assetId)) {
+        sendJson(res, 400, { error: 'Invalid assetId' });
+        return true;
+      }
+      if (req.method === 'DELETE') {
+        const deleted = deleteAssetLibraryItem(db, { id: assetId, assetDir: ASSET_DIR });
+        if (!deleted) {
+          sendJson(res, 404, { error: '素材不存在' });
+          return true;
+        }
+        console.log(`[asset-library] 删除素材: id=${assetId}`);
+        sendJson(res, 200, { ok: true, id: assetId });
+        return true;
+      }
+      const body = await readJsonBody(req, 2 * 1024 * 1024);
+      const updated = updateAssetLibraryItem(db, assetId, body);
+      if (!updated) {
+        sendJson(res, 404, { error: '素材不存在' });
+        return true;
+      }
+      console.log(`[asset-library] 更新素材: id=${assetId}`);
+      sendJson(res, 200, { ok: true, asset: updated });
+      return true;
+    }
+
     const imageMatch = apiPathname.match(/^\/api\/flyreq\/images\/([^/]+)\/(\d+)(?:\/(\d+))?$/);
     if (req.method === 'GET' && imageMatch) {
       const taskId = imageMatch[1];
@@ -3940,7 +4042,8 @@ async function handleApi(req, res, pathname) {
 }
 
 initDatabase();
-const storageReady = ensureImageDir() && ensureVideoDir();
+const assetLibraryReady = initAssetLibrary(db, ASSET_DIR);
+const storageReady = ensureImageDir() && ensureVideoDir() && assetLibraryReady;
 if (storageReady) {
   logBaseUrlRewriteConfiguration();
   cleanupExpiredTasks();

@@ -1,6 +1,7 @@
 'use client';
 
 import { closeIndexedDbOnVersionChange, ensureIndexedDbSchema, INDEXED_DB } from '@/lib/storage-contract';
+import { queueAssetDelete, queueAssetUpdate, queueAssetUpload } from '@/lib/asset-server-client';
 
 export type AssetSourceKind =
   | 'text-to-image'
@@ -324,6 +325,23 @@ async function putAssetAndBlob(asset: AssetItem, blobRecord: AssetBlobRecord | n
   });
 }
 
+/**
+ * 写入从服务端下载的素材及其二进制，供启动同步使用。
+ * @param asset 素材元数据。
+ * @param blobRecord 二进制记录；文本素材传 null。
+ */
+export async function saveSyncedAsset(asset: AssetItem, blobRecord: AssetBlobRecord | null): Promise<void> {
+  await putAssetAndBlob(asset, blobRecord);
+}
+
+/**
+ * 仅覆盖素材元数据，保留本地二进制（用于 last-write-wins 同步）。
+ * @param asset 合并后的素材元数据。
+ */
+export async function saveAssetMetadata(asset: AssetItem): Promise<void> {
+  await putAssetAndBlob(asset, null);
+}
+
 export async function addImageAsset(input: AddImageAssetInput): Promise<ImageAsset> {
   const sourceBlob = input.blob;
   const mimeType = sourceBlob.type || 'image/png';
@@ -356,6 +374,11 @@ export async function addImageAsset(input: AddImageAssetInput): Promise<ImageAss
       note: input.note || sameSourceAsset.note,
     };
     await putAssetAndBlob(updated, null);
+    // 服务端可能早已存在该素材：先按 ID 幂等导入，再同步本次更新后的标签/备注。
+    void (async () => {
+      await queueAssetUpload(updated, existingBlob?.blob || sourceBlob, existingBlob?.thumbnailBlob);
+      await queueAssetUpdate(updated);
+    })();
     return updated;
   }
 
@@ -397,6 +420,7 @@ export async function addImageAsset(input: AddImageAssetInput): Promise<ImageAss
     lastUsedAt: createdAt,
   };
   await putAssetAndBlob(asset, blobRecord);
+  void queueAssetUpload(asset, sourceBlob, existingBlob ? existingBlob.thumbnailBlob : blobRecord?.thumbnailBlob);
   return asset;
 }
 
@@ -485,6 +509,10 @@ export async function addTextAsset(input: AddTextAssetInput): Promise<TextAsset>
       updatedAt: createdAt,
     };
     await putAssetAndBlob(updated, null);
+    void (async () => {
+      await queueAssetUpload(updated);
+      await queueAssetUpdate(updated);
+    })();
     return updated;
   }
 
@@ -502,6 +530,7 @@ export async function addTextAsset(input: AddTextAssetInput): Promise<TextAsset>
     lastUsedAt: createdAt,
   };
   await putAssetAndBlob(asset, null);
+  void queueAssetUpload(asset);
   return asset;
 }
 
@@ -611,12 +640,15 @@ export async function updateMediaAsset(assetId: string, input: UpdateMediaAssetI
     updatedAt: now(),
   };
   await putAssetAndBlob(updated, null);
+  void queueAssetUpdate(updated);
 }
 
 export async function touchImageAsset(assetId: string): Promise<void> {
   const current = await getImageAsset(assetId);
   if (!current) return;
-  await putAssetAndBlob({ ...current, lastUsedAt: now(), updatedAt: now() }, null);
+  const updated = { ...current, lastUsedAt: now(), updatedAt: now() };
+  await putAssetAndBlob(updated, null);
+  void queueAssetUpdate(updated);
 }
 
 export async function touchAsset(assetId: string): Promise<void> {
@@ -625,7 +657,9 @@ export async function touchAsset(assetId: string): Promise<void> {
   const asset = await getFromStore<AssetItem>(db, ASSETS_STORE, assetId);
   db.close();
   if (!asset) return;
-  await putAssetAndBlob({ ...asset, lastUsedAt: now(), updatedAt: now() }, null);
+  const updated = { ...asset, lastUsedAt: now(), updatedAt: now() };
+  await putAssetAndBlob(updated, null);
+  if (!isMediaAsset(updated)) void queueAssetUpdate(updated);
 }
 
 export async function deleteAsset(assetId: string): Promise<void> {
@@ -638,7 +672,7 @@ export async function deleteAsset(assetId: string): Promise<void> {
   }
   const assets = await getAllFromStore<AssetItem>(db, ASSETS_STORE);
   const shouldDeleteBlob = !isTextAsset(asset) && assets.filter(item => !isTextAsset(item) && item.id !== assetId && item.blobKey === asset.blobKey).length === 0;
-  return new Promise((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     const tx = db.transaction([ASSETS_STORE, BLOBS_STORE], 'readwrite');
     tx.objectStore(ASSETS_STORE).delete(assetId);
     if (!isTextAsset(asset) && shouldDeleteBlob) tx.objectStore(BLOBS_STORE).delete(asset.blobKey);
@@ -649,6 +683,8 @@ export async function deleteAsset(assetId: string): Promise<void> {
       reject(error);
     };
   });
+  // 本地删除成功后异步清理服务端；失败只告警，不回滚本地。
+  void queueAssetDelete(assetId);
 }
 
 export async function deleteImageAsset(assetId: string): Promise<void> {

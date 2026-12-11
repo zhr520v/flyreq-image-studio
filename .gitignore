@@ -26,6 +26,7 @@ backend/flyreq-tasks.sqlite*
 backend/model-registry.json
 backend/.model-registry.json.*.tmp
 backend/flyreq-images/
+backend/flyreq-assets/
 backend/logs/
 logs/
 # IDE/Editor configs

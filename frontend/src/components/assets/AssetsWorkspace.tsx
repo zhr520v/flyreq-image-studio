@@ -56,6 +56,7 @@ import {
   isMediaAsset,
 } from '@/lib/asset-store';
 import { generateAssetMetadata, type AssetMetadataSuggestion } from '@/lib/asset-metadata-client';
+import { ASSET_SYNC_EVENT } from '@/lib/asset-server-client';
 import { dispatchImageActionToast, runImageAction, type ImageActionPayload } from '@/lib/image-actions';
 import { loadJsonFromStorage, saveJsonToStorage } from '@/lib/settings-storage';
 import { requireDefaultConfiguredTextModel } from '@/lib/model-endpoints';
@@ -355,6 +356,15 @@ export function AssetsWorkspace({ wideMode = false, active = true }: AssetsWorks
   /* eslint-disable react-hooks/set-state-in-effect */
   useEffect(() => {
     if (active) void reload();
+  }, [active, reload]);
+
+  // 启动同步下载完服务端素材后自动刷新列表，无需用户手动刷新页面。
+  useEffect(() => {
+    const handleAssetsUpdated = () => {
+      if (active) void reload();
+    };
+    window.addEventListener(ASSET_SYNC_EVENT, handleAssetsUpdated);
+    return () => window.removeEventListener(ASSET_SYNC_EVENT, handleAssetsUpdated);
   }, [active, reload]);
 
   useEffect(() => {
