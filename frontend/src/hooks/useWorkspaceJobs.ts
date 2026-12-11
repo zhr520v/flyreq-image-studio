@@ -24,6 +24,7 @@ import {
   mergeServerImageHistory,
   type ServerHistoryClearScope,
 } from '@/lib/server-image-history';
+import { migrateLocalHistoryToServer } from '@/lib/local-history-migration';
 
 function isWaitingJob(job: StoredJob): boolean {
   return job.status === 'processing' || job.status === 'queued' || job.status === '排队中';
@@ -69,6 +70,11 @@ export function useWorkspaceJobs(options: WorkspaceJobsOptions = {}) {
     return () => window.removeEventListener('flyreq-model-registry-updated', refreshApiKeyState);
   }, []);
   const [loadedImages, setLoadedImages] = useState<Set<string>>(new Set());
+  // 无本地任务时无需等待 IndexedDB 图片加载，直接视为就绪。
+  const [localImagesReady, setLocalImagesReady] = useState(() => loadInitialJobs().length === 0);
+  const [serverHistoryLoaded, setServerHistoryLoaded] = useState(false);
+  const [serverHistoryTaskIds, setServerHistoryTaskIds] = useState<string[]>([]);
+  const migrationStartedRef = useRef(false);
   const [retryData, setRetryData] = useState<RetryData | null>(null);
   const [clearAllDialogOpen, setClearAllDialogOpen] = useState<Mode | null>(null);
   const [cancelJobId, setCancelJobId] = useState<string | null>(null);
@@ -77,38 +83,49 @@ export function useWorkspaceJobs(options: WorkspaceJobsOptions = {}) {
     const stored = loadInitialJobs();
     saveJobs(stored);
 
-    if (stored.length > 0) {
-      openDB()
-        .then(db => {
-          if (!db) return;
-          const request = db.transaction(IMG_STORE, 'readonly').objectStore(IMG_STORE).getAll();
-          request.onsuccess = () => {
-            const imageMap = new Map<string, StoredJob>();
-            for (const image of request.result as StoredJob[]) {
-              imageMap.set(image.id, image);
-            }
-
-            setJobs(prev => prev.map(job => {
-              const image = imageMap.get(job.id);
-              if (!image) return job;
-
-              const persistedImages = image.images || (image.imageData ? [image.imageData] : []);
-              if (persistedImages.length === 0) return job;
-
-              return {
-                ...job,
-                images: persistedImages,
-                imageData: persistedImages[0],
-                refImages: image.refImages,
-                error: image.error,
-              };
-            }));
-            setLoadedImages(prev => new Set([...prev, ...imageMap.keys()]));
-          };
-          request.onerror = () => reportWorkspaceStorageError(request.error);
-        })
-        .catch(reportWorkspaceStorageError);
+    if (stored.length === 0) {
+      return;
     }
+    openDB()
+      .then(db => {
+        if (!db) {
+          setLocalImagesReady(true);
+          return;
+        }
+        const request = db.transaction(IMG_STORE, 'readonly').objectStore(IMG_STORE).getAll();
+        request.onsuccess = () => {
+          const imageMap = new Map<string, StoredJob>();
+          for (const image of request.result as StoredJob[]) {
+            imageMap.set(image.id, image);
+          }
+
+          setJobs(prev => prev.map(job => {
+            const image = imageMap.get(job.id);
+            if (!image) return job;
+
+            const persistedImages = image.images || (image.imageData ? [image.imageData] : []);
+            if (persistedImages.length === 0) return job;
+
+            return {
+              ...job,
+              images: persistedImages,
+              imageData: persistedImages[0],
+              refImages: image.refImages,
+              error: image.error,
+            };
+          }));
+          setLoadedImages(prev => new Set([...prev, ...imageMap.keys()]));
+          setLocalImagesReady(true);
+        };
+        request.onerror = () => {
+          reportWorkspaceStorageError(request.error);
+          setLocalImagesReady(true);
+        };
+      })
+      .catch(error => {
+        reportWorkspaceStorageError(error);
+        setLocalImagesReady(true);
+      });
   }, []);
 
   useEffect(() => {
@@ -118,6 +135,8 @@ export function useWorkspaceJobs(options: WorkspaceJobsOptions = {}) {
       .then(serverTasks => {
         if (cancelled) return;
         setJobs(prev => mergeServerImageHistory(prev, serverTasks).jobs);
+        setServerHistoryTaskIds(serverTasks.map(task => task.id).filter(Boolean));
+        setServerHistoryLoaded(true);
         const imageTaskIds = serverTasks
           .filter(task => (task.images?.length || 0) > 0 || (task.items || []).some(item => (item.imageUrls?.length || 0) > 0 || item.imageUrl))
           .map(task => task.id);
@@ -126,7 +145,11 @@ export function useWorkspaceJobs(options: WorkspaceJobsOptions = {}) {
         }
       })
       .catch(error => {
+        if (cancelled) return;
         console.warn('[server-history] 服务端图片历史加载失败，已回退本地缓存', error);
+        // 拉取失败时仍允许本地迁移：导入接口按任务 ID 去重，重复上传会被安全跳过。
+        setServerHistoryTaskIds([]);
+        setServerHistoryLoaded(true);
       });
     return () => { cancelled = true; };
   }, []);
@@ -138,6 +161,28 @@ export function useWorkspaceJobs(options: WorkspaceJobsOptions = {}) {
       return next;
     });
   }, []);
+
+  useEffect(() => {
+    // 等本地 IndexedDB 图片与服务端历史都就绪后，只执行一次本地历史迁移。
+    // 无痕浏览器本地没有任务，会自然跳过；上传失败的本地记录保持原样。
+    if (migrationStartedRef.current || !localImagesReady || !serverHistoryLoaded) return;
+    migrationStartedRef.current = true;
+    void migrateLocalHistoryToServer(
+      jobsRef.current,
+      serverHistoryTaskIds.map(id => ({ id })),
+      {
+        onUploaded: (localJobId, serverTaskId) => {
+          persistJobs(prev => prev.map(job => (
+            job.id === localJobId
+              ? { ...job, serverTaskId, serverHistory: true }
+              : job
+          )));
+        },
+      },
+    ).catch(error => {
+      console.warn('[server-history] 本地历史一次性导入失败', error);
+    });
+  }, [localImagesReady, serverHistoryLoaded, serverHistoryTaskIds, persistJobs]);
 
   const addJob = useCallback((job: StoredJob) => {
     persistJobs(prev => [job, ...prev]);

@@ -7,6 +7,7 @@
  * 便于用临时 SQLite 与临时目录做单元测试。
  */
 
+const { randomUUID } = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -19,6 +20,15 @@ const MAX_ITEM_INDEX = 100000;
 const IMAGE_FILE_EXTENSIONS = Object.freeze(['.png', '.jpg', '.jpeg', '.webp']);
 const ACTIVE_TASK_STATUSES = new Set(['queued', '排队中', 'processing']);
 const TASK_ID_PATTERN = /^[A-Za-z0-9-]+$/;
+
+const MAX_IMPORT_IMAGES = 16;
+const MAX_IMPORT_IMAGE_BYTES = 32 * 1024 * 1024;
+const MAX_IMPORT_PROMPT_CHARS = 100000;
+const MAX_IMPORT_SHORT_FIELD_CHARS = 256;
+const MAX_IMPORT_URL_CHARS = 2048;
+const IMPORT_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const IMPORT_DATA_URL_PATTERN = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/]+={0,2})$/i;
+const IMPORT_OUTPUT_SIZES = new Set(['auto', '512', '1K', '2K', '4K']);
 
 /**
  * 判断模式是否属于图片生成任务（显式排除视频任务）。
@@ -447,6 +457,243 @@ function clearImageTasks(db, { scope, imageDir }) {
   return { deleted, skipped, failed, filesDeleted };
 }
 
+/**
+ * 创建导入接口使用的 400 校验错误，交由 HTTP 层统一转换。
+ * @param {string} message 面向调用方的错误说明。
+ * @returns {Error} 带 statusCode 的错误对象。
+ */
+function createImportValidationError(message) {
+  const error = new Error(message);
+  error.statusCode = 400;
+  return error;
+}
+
+/**
+ * 将本地任务 ID 归一化为服务端可安全落盘的任务 ID。
+ * 只接受标准 UUID；其余情况生成新的 UUID，避免任何路径分隔符进入文件名。
+ * @param {unknown} value 客户端提交的任务 ID。
+ * @returns {string} 小写 UUID。
+ */
+function normalizeImportTaskId(value) {
+  if (typeof value === 'string' && IMPORT_UUID_PATTERN.test(value.trim())) {
+    return value.trim().toLowerCase();
+  }
+  return randomUUID();
+}
+
+/**
+ * 读取可选的短文本字段，非字符串与空值统一视为未提供。
+ * @param {unknown} value 原始字段值。
+ * @param {number} maxChars 最大保留字符数。
+ * @returns {string|null} 去空白后的字段值。
+ */
+function normalizeImportOptionalString(value, maxChars) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxChars) : null;
+}
+
+/**
+ * 归一化导入任务的输出分辨率档位。
+ * @param {unknown} value 原始档位。
+ * @returns {string|null} 受支持的档位；未知值返回 null。
+ */
+function normalizeImportOutputSize(value) {
+  if (typeof value !== 'string') return null;
+  const raw = value.trim();
+  if (!raw) return null;
+  const normalized = raw.toLowerCase() === 'auto' ? 'auto' : raw.toUpperCase();
+  return IMPORT_OUTPUT_SIZES.has(normalized) ? normalized : null;
+}
+
+/**
+ * 归一化导入任务的时间字段；无法解析时回退到备用时间。
+ * @param {unknown} value 原始 ISO 时间。
+ * @param {string} fallback 备用 ISO 时间。
+ * @returns {string} 标准化后的 ISO 时间。
+ */
+function normalizeImportIso(value, fallback) {
+  if (typeof value !== 'string' || !value.trim()) return fallback;
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return fallback;
+  return new Date(parsed).toISOString();
+}
+
+/**
+ * 根据文件头识别图片真实格式，防止 data URL 伪造 MIME 类型。
+ * @param {Buffer} buffer 图片二进制数据。
+ * @returns {string|null} 识别出的 MIME 类型；不支持时返回 null。
+ */
+function detectImageMimeFromBuffer(buffer) {
+  if (buffer.length >= 8
+    && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47
+    && buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buffer.length >= 12
+    && buffer.toString('ascii', 0, 4) === 'RIFF'
+    && buffer.toString('ascii', 8, 12) === 'WEBP') {
+    return 'image/webp';
+  }
+  return null;
+}
+
+/**
+ * 将受支持的图片 MIME 转换为现有落盘规则使用的扩展名。
+ * @param {string} mimeType 图片 MIME 类型。
+ * @returns {string} 文件扩展名（不含点）。
+ */
+function getImportImageExtension(mimeType) {
+  if (mimeType === 'image/jpeg') return 'jpg';
+  if (mimeType === 'image/webp') return 'webp';
+  return 'png';
+}
+
+/**
+ * 严格解码导入图片的 base64 data URL，并校验大小与真实格式。
+ * @param {unknown} value 客户端提交的 data URL。
+ * @param {number} index 图片序号，用于生成错误说明。
+ * @returns {{buffer: Buffer, mimeType: string, extension: string}} 解码后的图片。
+ */
+function decodeImportImageDataUrl(value, index) {
+  if (typeof value !== 'string') {
+    throw createImportValidationError(`images[${index}] 必须是 data URL 字符串`);
+  }
+  const match = IMPORT_DATA_URL_PATTERN.exec(value.trim());
+  if (!match) {
+    throw createImportValidationError(`images[${index}] 必须是以 base64 编码的 PNG/JPEG/WebP data URL`);
+  }
+  const mimeType = match[1].toLowerCase();
+  const encoded = match[2];
+  if (encoded.length === 0 || encoded.length % 4 !== 0) {
+    throw createImportValidationError(`images[${index}] 的 base64 数据无效`);
+  }
+  const padding = encoded.endsWith('==') ? 2 : encoded.endsWith('=') ? 1 : 0;
+  const byteLength = (encoded.length / 4) * 3 - padding;
+  if (byteLength <= 0 || byteLength > MAX_IMPORT_IMAGE_BYTES) {
+    throw createImportValidationError(`images[${index}] 大小无效或超过单张图片上限`);
+  }
+  const buffer = Buffer.from(encoded, 'base64');
+  if (buffer.length !== byteLength) {
+    throw createImportValidationError(`images[${index}] 的 base64 数据无效`);
+  }
+  if (detectImageMimeFromBuffer(buffer) !== mimeType) {
+    throw createImportValidationError(`images[${index}] 内容与声明的图片格式不一致`);
+  }
+  return { buffer, mimeType, extension: getImportImageExtension(mimeType) };
+}
+
+/**
+ * 导入一条浏览器本地已完成任务及其图片产物。
+ *
+ * - 任务 ID 必须是 UUID 才复用，否则生成新 UUID（响应返回实际 ID）。
+ * - 已存在的任务直接返回 skipped，不重复写文件或数据库。
+ * - 图片文件名与 task_items.image_data 完全复用现有成功任务规则。
+ *
+ * @param {object} db better-sqlite3 或 node:sqlite 数据库连接。
+ * @param {{task: unknown, imageDir: string, retentionDays?: number}} options 导入参数。
+ * @returns {{ok: true, id: string, images?: number, skipped?: true}} 导入结果。
+ */
+function importImageTask(db, { task, imageDir, retentionDays = DEFAULT_RETENTION_DAYS }) {
+  if (!task || typeof task !== 'object' || Array.isArray(task)) {
+    throw createImportValidationError('task 必须是对象');
+  }
+  if (!isImageTaskMode(task.mode)) {
+    throw createImportValidationError('mode 必须是 text-to-image 或 image-to-image');
+  }
+  if (typeof task.prompt !== 'string' || task.prompt.length > MAX_IMPORT_PROMPT_CHARS) {
+    throw createImportValidationError('prompt 必须是字符串且长度不能超过限制');
+  }
+  if (!Array.isArray(task.images) || task.images.length < 1 || task.images.length > MAX_IMPORT_IMAGES) {
+    throw createImportValidationError(`images 必须是 1-${MAX_IMPORT_IMAGES} 项的数组`);
+  }
+  if (typeof imageDir !== 'string' || !imageDir) {
+    throw new Error('imageDir 无效');
+  }
+
+  const taskId = normalizeImportTaskId(task.id);
+  if (db.prepare('SELECT id FROM tasks WHERE id = ?').get(taskId)) {
+    return { ok: true, id: taskId, skipped: true };
+  }
+
+  const decodedImages = task.images.map((value, index) => decodeImportImageDataUrl(value, index));
+  const now = new Date().toISOString();
+  const createdAt = normalizeImportIso(task.createdAt, now);
+  const completedAt = normalizeImportIso(task.completedAt, createdAt);
+  const expiresAt = computeRetentionExpiresAt(completedAt, retentionDays);
+  const imageRefs = decodedImages.map((_, index) => `URL:/api/flyreq/images/${taskId}/${index}/0`);
+  const requestJson = {
+    mode: task.mode,
+    source: 'local-import',
+    protocol: normalizeImportOptionalString(task.protocol, MAX_IMPORT_SHORT_FIELD_CHARS),
+    baseUrl: normalizeImportOptionalString(task.baseUrl, MAX_IMPORT_URL_CHARS),
+    prompt: task.prompt,
+    outputSize: normalizeImportOutputSize(task.outputSize),
+    customSize: normalizeImportOptionalString(task.customSize, MAX_IMPORT_SHORT_FIELD_CHARS),
+    customSizeAlignMultiple: true,
+    aspectRatio: normalizeImportOptionalString(task.aspectRatio, MAX_IMPORT_SHORT_FIELD_CHARS),
+    temperature: typeof task.temperature === 'number' && Number.isFinite(task.temperature)
+      && task.temperature >= 0 && task.temperature <= 2
+      ? task.temperature
+      : null,
+    model: normalizeImportOptionalString(task.model, MAX_IMPORT_SHORT_FIELD_CHARS) || '',
+    streamImages: false,
+    parallelCount: decodedImages.length,
+    promptVariants: [],
+    images: [],
+  };
+  const resultJson = { images: imageRefs };
+
+  const resolvedImageDir = path.resolve(imageDir);
+  fs.mkdirSync(resolvedImageDir, { recursive: true });
+  const createdFiles = [];
+  try {
+    for (let index = 0; index < decodedImages.length; index++) {
+      const fileName = `${taskId}-${index}-0.${decodedImages[index].extension}`;
+      const filePath = path.resolve(resolvedImageDir, fileName);
+      if (path.dirname(filePath) !== resolvedImageDir) {
+        throw new Error('图片文件路径校验失败');
+      }
+      // 先登记再写入，确保写入中途失败时也能清理残留文件。
+      createdFiles.push(filePath);
+      fs.writeFileSync(filePath, decodedImages[index].buffer);
+    }
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(`
+        INSERT INTO tasks (id, status, mode, request_json, result_json, error, warning, created_at, completed_at, expires_at)
+        VALUES (?, 'completed', ?, ?, ?, NULL, NULL, ?, ?, ?)
+      `).run(taskId, task.mode, JSON.stringify(requestJson), JSON.stringify(resultJson), createdAt, completedAt, expiresAt);
+      const insertItem = db.prepare(`
+        INSERT INTO task_items (task_id, item_index, status, image_data, error, created_at, completed_at)
+        VALUES (?, ?, 'completed', ?, NULL, ?, ?)
+      `);
+      for (let index = 0; index < imageRefs.length; index++) {
+        insertItem.run(taskId, index, JSON.stringify([imageRefs[index]]), createdAt, completedAt);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      try { db.exec('ROLLBACK'); } catch { /* 事务可能已由 SQLite 自动回滚。 */ }
+      throw error;
+    }
+
+    return { ok: true, id: taskId, images: decodedImages.length };
+  } catch (error) {
+    // 并发导入同一任务时，另一请求可能已提交成功；此时保留文件并返回 skipped。
+    if (db.prepare('SELECT id FROM tasks WHERE id = ?').get(taskId)) {
+      return { ok: true, id: taskId, skipped: true };
+    }
+    for (const filePath of createdFiles) {
+      try { fs.unlinkSync(filePath); } catch { /* 清理失败不覆盖原始错误。 */ }
+    }
+    throw error;
+  }
+}
+
 module.exports = {
   IMAGE_TASK_MODES,
   DEFAULT_RETENTION_DAYS,
@@ -466,4 +713,5 @@ module.exports = {
   getImageTask,
   deleteImageTaskRecord,
   clearImageTasks,
+  importImageTask,
 };

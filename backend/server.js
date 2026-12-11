@@ -36,6 +36,7 @@ const {
   deleteTaskImageFiles: deleteTaskImageFilesInDir,
   listImageTasks,
   clearImageTasks,
+  importImageTask,
 } = require('./image-history');
 
 const ENV_FILE_PATHS = [...new Set([
@@ -425,6 +426,9 @@ const DB_PATH = process.env.FLYREQ_TASK_DB || path.join(__dirname, 'flyreq-tasks
 // 模型配置与任务数据库放在同一持久化目录，便于随现有 data 卷一起备份。
 const MODEL_REGISTRY_PATH = path.join(path.dirname(DB_PATH), 'model-registry.json');
 const MODEL_REGISTRY_BODY_LIMIT_BYTES = 2 * 1024 * 1024;
+// 本地历史导入一次只包含一条任务（最多 16 张图片），需要独立的大请求体上限；
+// 其他路由继续沿用各自的限制，不因导入接口而放宽。
+const IMPORT_HISTORY_BODY_LIMIT_BYTES = 64 * 1024 * 1024;
 const TASK_TTL_MS = 12 * 60 * 60 * 1000;
 const CLEANUP_INTERVAL_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
@@ -3801,6 +3805,19 @@ async function handleApi(req, res, pathname) {
       const result = clearImageTasks(db, { scope, imageDir: IMAGE_DIR });
       console.log(`[image-history] 清空图片历史: scope=${scope}, deleted=${result.deleted}, skipped=${result.skipped}, failed=${result.failed}, files=${result.filesDeleted}`);
       sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    if (req.method === 'POST' && apiPathname === '/api/flyreq/tasks/import-history') {
+      // 一次性导入浏览器本地历史：只写历史与产物，不进入队列、不调用上游、不保存 API Key。
+      const body = await readJsonBody(req, IMPORT_HISTORY_BODY_LIMIT_BYTES);
+      const result = importImageTask(db, {
+        task: body?.task,
+        imageDir: IMAGE_DIR,
+        retentionDays: getImageTaskRetentionDays(),
+      });
+      console.log(`[image-history] 导入本地历史: id=${result.id}, images=${result.images || 0}, skipped=${result.skipped === true}`);
+      sendJson(res, 200, result);
       return true;
     }
 

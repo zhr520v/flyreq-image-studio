@@ -20,6 +20,7 @@ const {
   getImageTask,
   deleteImageTaskRecord,
   clearImageTasks,
+  importImageTask,
 } = require('../image-history');
 
 function createTempDir() {
@@ -106,6 +107,28 @@ function writeImage(imageDir, taskId, index, subIndex, extension = 'png', bytes 
   const filePath = path.join(imageDir, `${taskId}-${index}-${subIndex}.${extension}`);
   fs.writeFileSync(filePath, bytes);
   return filePath;
+}
+
+// 1x1 透明 PNG，用于验证导入接口的严格 base64 解码与图片落盘。
+const PNG_1X1_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=';
+const PNG_1X1_BUFFER = Buffer.from(PNG_1X1_BASE64, 'base64');
+
+function buildImportTask(overrides = {}) {
+  return {
+    id: '11111111-1111-4111-8111-111111111111',
+    mode: 'text-to-image',
+    prompt: '一只在雪地里的猫',
+    model: 'seedream-5.0-pro',
+    protocol: 'openai',
+    baseUrl: 'https://flyreq.com',
+    outputSize: '2K',
+    aspectRatio: '1:1',
+    temperature: 1,
+    createdAt: '2026-12-11T09:55:00.000Z',
+    completedAt: '2026-12-11T09:57:00.000Z',
+    images: [`data:image/png;base64,${PNG_1X1_BASE64}`],
+    ...overrides,
+  };
 }
 
 test('保留期解析与到期时间计算', () => {
@@ -406,6 +429,117 @@ test('伪造的图片引用无法读取其他任务或目录外文件', () => {
     const task = getImageTask(db, 'task-owner', imageDir);
     assert.deepEqual(task.images, []);
     assert.equal(task.status, 'failed');
+  } finally {
+    db.close();
+    fs.rmSync(imageDir, { recursive: true, force: true });
+  }
+});
+
+test('导入本地历史写入图片、任务条目并可被列表读取', () => {
+  const imageDir = createTempDir();
+  const db = createDatabase();
+  try {
+    const task = buildImportTask();
+    const result = importImageTask(db, { task, imageDir, retentionDays: 0 });
+    assert.deepEqual(result, { ok: true, id: task.id, images: 1 });
+
+    const filePath = path.join(imageDir, `${task.id}-0-0.png`);
+    assert.equal(fs.existsSync(filePath), true);
+    assert.equal(fs.readFileSync(filePath).equals(PNG_1X1_BUFFER), true);
+
+    const list = listImageTasks(db, { imageDir });
+    assert.equal(list.total, 1);
+    const imported = list.tasks[0];
+    assert.equal(imported.id, task.id);
+    assert.equal(imported.status, 'completed');
+    assert.equal(imported.mode, 'text-to-image');
+    assert.equal(imported.prompt, task.prompt);
+    assert.equal(imported.model, task.model);
+    assert.equal(imported.outputSize, '2K');
+    assert.equal(imported.aspectRatio, '1:1');
+    assert.equal(imported.createdAt, task.createdAt);
+    assert.equal(imported.completedAt, task.completedAt);
+    assert.equal(imported.expiresAt, null);
+    assert.deepEqual(imported.images, [`/api/flyreq/tasks/${task.id}/items/0/images/0`]);
+    assert.equal(imported.items.length, 1);
+    assert.equal(imported.items[0].status, 'completed');
+
+    const row = db.prepare('SELECT request_json, expires_at FROM tasks WHERE id = ?').get(task.id);
+    const request = JSON.parse(row.request_json);
+    assert.equal(request.apiKey, undefined);
+    assert.equal(request.prompt, task.prompt);
+    assert.equal(request.parallelCount, 1);
+    assert.equal(row.expires_at, null);
+  } finally {
+    db.close();
+    fs.rmSync(imageDir, { recursive: true, force: true });
+  }
+});
+
+test('重复导入同一任务返回 skipped 且不重复写文件或条目', () => {
+  const imageDir = createTempDir();
+  const db = createDatabase();
+  try {
+    const task = buildImportTask();
+    assert.deepEqual(importImageTask(db, { task, imageDir, retentionDays: 30 }), {
+      ok: true,
+      id: task.id,
+      images: 1,
+    });
+    assert.deepEqual(importImageTask(db, { task, imageDir, retentionDays: 30 }), {
+      ok: true,
+      id: task.id,
+      skipped: true,
+    });
+
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM tasks WHERE id = ?').get(task.id).count, 1);
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM task_items WHERE task_id = ?').get(task.id).count, 1);
+    assert.equal(fs.readdirSync(imageDir).filter(name => name.startsWith(`${task.id}-`)).length, 1);
+  } finally {
+    db.close();
+    fs.rmSync(imageDir, { recursive: true, force: true });
+  }
+});
+
+test('非 UUID 本地 ID 会生成新的服务端 UUID', () => {
+  const imageDir = createTempDir();
+  const db = createDatabase();
+  try {
+    const result = importImageTask(db, {
+      task: buildImportTask({ id: 'local-job-1' }),
+      imageDir,
+      retentionDays: 0,
+    });
+    assert.equal(result.ok, true);
+    assert.match(result.id, /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
+    assert.notEqual(result.id, 'local-job-1');
+    assert.equal(listImageTasks(db, { imageDir }).tasks[0].id, result.id);
+  } finally {
+    db.close();
+    fs.rmSync(imageDir, { recursive: true, force: true });
+  }
+});
+
+test('导入接口拒绝非法 body、图片格式与数量', () => {
+  const imageDir = createTempDir();
+  const db = createDatabase();
+  try {
+    const expectBadRequest = task => assert.throws(
+      () => importImageTask(db, { task, imageDir }),
+      error => error.statusCode === 400,
+    );
+
+    expectBadRequest(null);
+    expectBadRequest(buildImportTask({ mode: 'video-generation' }));
+    expectBadRequest(buildImportTask({ prompt: 42 }));
+    expectBadRequest(buildImportTask({ images: [] }));
+    expectBadRequest(buildImportTask({ images: Array.from({ length: 17 }, () => `data:image/png;base64,${PNG_1X1_BASE64}`) }));
+    expectBadRequest(buildImportTask({ images: ['data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw=='] }));
+    expectBadRequest(buildImportTask({ images: [`data:image/jpeg;base64,${PNG_1X1_BASE64}`] }));
+    expectBadRequest(buildImportTask({ images: ['data:image/png;base64,not-base64!!'] }));
+
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM tasks').get().count, 0);
+    assert.deepEqual(fs.readdirSync(imageDir), []);
   } finally {
     db.close();
     fs.rmSync(imageDir, { recursive: true, force: true });
