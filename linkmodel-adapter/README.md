@@ -13,7 +13,7 @@ LinkModel's native image API is asynchronous:
 This adapter hides that lifecycle behind the synchronous OpenAI Images shape:
 
 - `POST /v1/images/generations` (JSON)
-- `POST /v1/images/edits` (multipart)
+- `POST /v1/images/edits` (multipart or JSON references, at least one image)
 - `GET /v1/models`
 - `GET /healthz`
 
@@ -57,21 +57,52 @@ the adapter calls LinkModel and polls the task.
 | FlyReq / OpenAI field | LinkModel mapping |
 | --- | --- |
 | `prompt` | `prompt` |
-| `size` (`WIDTHxHEIGHT`) | `size` |
-| `aspect_ratio` when `size` is absent | converted to a 2K pixel size |
-| `quality` | ignored; derived as `1K` / `2K` from `size` |
-| `image` / `images` | `images` (URL or raw Base64) |
-| `output_format` | `png` / `jpeg` (WebP is converted to PNG) |
-| `background` | `opaque` / `transparent` |
-| `n` | split into up to 4 LinkModel tasks |
+| `size` | Positive `WIDTHxHEIGHT`, at most 2048 per side; explicit pixels take precedence. |
+| `aspect_ratio` | For missing or `auto` size, map a known ratio to pixels; absent/`auto` ratio defaults to `2048x2048`. Reject unmapped ratios in this mode. |
+| `quality` | Explicit `1K`/`2K` wins after size validation. OpenAI `auto`/`low`/`medium`/`high` use the compatibility rules below. No `4K`. |
+| `image` / `image[]` / `images` | Up to 10 references: non-empty multipart files (20 MiB limit each), HTTP(S) URLs or Base64. Only generations allow no references. |
+| `output_format` | `png` / `jpeg` (WebP requests use PNG) |
+| `background` | `opaque` / `transparent`; transparency requires exactly one reference and PNG output. |
+| `n` | Integer or complete integer string from 1 through 4, default 1. Sequential tasks with `max_images=1`. |
+| `stream` | Always a single JSON response, even for `true`; no SSE. |
 
-Limits:
+### FlyReq compatibility
 
-- Seedream 5.0 Pro supports **1K / 2K**, not 4K. Requests above 2048px on either
-  side are rejected with a clear error.
-- At most **10** reference images.
-- `max_images` is always `1`; each task returns one image.
-- Transparent background requires exactly one reference image and PNG output.
+With both explicit pixels and a ratio, the adapter reproduces FlyReq's two
+presets (1K short side 1024, 2K long side 2048, other side rounded to 16).
+Only a unique match selects that tier. For example, `1824x1024` + `16:9` is
+1K, `2048x1152` + `16:9` is 2K, and portrait dimensions work analogously.
+Ambiguous (`2048x1024` + `2:1`), unmatched or ratio-less pixel requests keep
+the legacy threshold: long side ≤1536 means 1K, otherwise 2K. Missing or
+`auto` size defaults to 2K. Neither `auto` nor an unsupported tier is sent.
+This is a compatibility policy, **not a billing guarantee**; area-based
+[pricing](https://www.linkmodel.ai/models/seedream-5.0-pro) does not establish the requested quality.
+
+### Failure and retry boundaries
+
+One creation POST per output, with no redirect replay or automatic resubmission.
+On an uncertain result, check upstream tasks before submitting again. A batch
+stops at the first error without returning partial results. Disconnecting stops
+local work, not tasks already accepted. Separate client requests are not deduplicated.
+
+Polling waits 10 seconds, then uses 3/6/10-second intervals at the 1/3-minute
+boundaries. GET transport failures, 408, 429, 5xx and empty image bodies are
+retried within the remaining budget, respecting `Retry-After`. Downloads reuse
+the signed URL without Bearer credentials for at most three attempts within
+120 seconds. Each attempt may use all remaining time. No URL refresh.
+
+References: [creation](https://docs.linkmodel.ai/api-reference/bytedance/seedream-50-pro),
+[polling](https://docs.linkmodel.ai/api-reference/image/query-image-task),
+[OpenAI edits](https://developers.openai.com/api/reference/resources/images/methods/edit/),
+[RFC 9110 §9.2.2](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2)
+and [§10.2.3](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3).
+
+### Tests
+
+In the adapter directory, use Node 22 and run `npm ci --ignore-scripts` then
+`npm test`. Tests use local HTTP and an in-memory upstream, not a model key.
+The image workflow runs these tests before login. Only `master` publishes
+`latest`; other manually selected branches publish the short SHA tag only.
 
 ## Environment variables
 
@@ -81,7 +112,7 @@ Limits:
 | `LINKMODEL_API_KEY` | empty | Fallback key if FlyReq does not send one |
 | `LINKMODEL_BASE_URL` | `https://api.linkmodel.ai/v1` | Upstream base URL |
 | `LINKMODEL_MODEL` | `seedream-5.0-pro` | Model ID |
-| `POLL_TIMEOUT_MS` | `900000` | Task polling timeout (15 min) |
+| `POLL_TIMEOUT_MS` | `900000` | Polling budget in milliseconds (15 min). Must be a safe integer greater than `10000` to allow the initial wait. Invalid values such as `15m`, `900_000` or `10000` stop startup before listening. |
 
 ## Health check
 

@@ -6,7 +6,8 @@
   "description": "OpenAI-compatible image API adapter for LinkModel Seedream 5.0 Pro",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test"
   },
   "engines": {
     "node": ">=20"
